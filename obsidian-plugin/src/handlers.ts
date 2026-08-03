@@ -1,5 +1,5 @@
 import { App, TFile, TFolder, requestUrl } from "obsidian";
-import { SaveRequestSchema, SaveRequest, SaveResponse, ListResponse, HealthResponse, CapturePayload } from "../../shared/src/types";
+import { SaveRequestSchema, SaveRequest, SaveResponse, ListResponse, HealthResponse } from "../../shared/src/types";
 import type QuickCapturePlugin from "./main";
 
 interface HttpResult { status: number; body: unknown; }
@@ -8,10 +8,10 @@ const ok = (body: unknown): HttpResult => ({ status: 200, body });
 export async function handleRequest(plugin: QuickCapturePlugin, url: string, method: string, body: string): Promise<HttpResult> {
   const { app } = plugin;
   const path = url.split("?")[0];
+  console.log("[QuickCapture]", method, path, body.length ? "body:" + body.length + "b" : "");
 
   if (path === "/health" && method === "GET") {
-    const r: HealthResponse = { status: "ok", version: "1.2.0", vault: app.vault.getName() };
-    return ok(r);
+    return ok({ status: "ok", version: "1.3.0", vault: app.vault.getName() } as HealthResponse);
   }
 
   if (path === "/folders" && method === "GET") {
@@ -24,41 +24,49 @@ export async function handleRequest(plugin: QuickCapturePlugin, url: string, met
 
   if (path === "/save" && method === "POST") {
     const parsed = SaveRequestSchema.safeParse(safeJson(body));
-    if (!parsed.success) return { status: 400, body: { success: false, error: parsed.error.message } };
-    const req = parsed.data;
-
-    // Защита от дубликатов: проверить source в frontmatter
-    if (req.mode === "create" && req.payload.url) {
-      const existing = await findBySource(app, req.payload.url);
-      if (existing) {
-        return ok({
-          success: false,
-          error: "duplicate",
-          data: { existing: existing.path, title: existing.basename }
-        } as SaveResponse);
-      }
+    if (!parsed.success) {
+      console.error("[QuickCapture] parse error:", parsed.error.issues);
+      return { status: 400, body: { success: false, error: parsed.error.message } };
     }
+    const req = parsed.data;
+    console.log("[QuickCapture] save:", req.mode, req.folder || "", req.filename || "");
 
-    const md = await buildMarkdown(req, app, plugin.settings.templates);
+    const templates = plugin.settings.templates || {};
+    const md = await buildMarkdown(req, app, templates);
 
     if (req.mode === "append" && req.filename) {
       const file = app.vault.getFileByPath(req.filename);
       if (!file) return { status: 404, body: { success: false, error: "File not found: " + req.filename } };
       const existing = await app.vault.read(file);
       await app.vault.modify(file, existing + "\n\n" + md);
+      console.log("[QuickCapture] appended to:", file.path);
       return ok({ success: true, path: file.path } as SaveResponse);
     }
 
-    // Умное имя файла: дата + slug
+    // Защита от дубликатов — возвращаем как отдельный статус, не ошибку
+    if (req.mode === "create" && req.payload.url) {
+      const existing = await findBySource(app, req.payload.url);
+      if (existing) {
+        console.log("[QuickCapture] duplicate detected:", existing.path);
+        return ok({
+          success: false,
+          error: "duplicate",
+          existing: existing.path,
+          title: existing.basename
+        } as any);
+      }
+    }
+
     const filename = req.filename || generateFilename(req.payload.title || "capture");
     const target = await createUniqueFile(app, req.folder, filename, md);
+    console.log("[QuickCapture] created:", target);
     return ok({ success: true, path: target } as SaveResponse);
   }
 
   if (path === "/download-image" && method === "POST") {
-    const body = safeJson(body) as { url: string; folder: string };
+    const b = safeJson(body) as { url: string; folder: string };
     try {
-      const result = await downloadImage(app, body.url, body.folder);
+      const result = await downloadImage(app, b.url, b.folder);
       return ok({ success: true, path: result });
     } catch (e: any) {
       return { status: 500, body: { success: false, error: e?.message || String(e) } };
@@ -121,8 +129,8 @@ async function createUniqueFile(app: App, folder: string, name: string, content:
 async function findBySource(app: App, source: string): Promise<TFile | null> {
   const files = app.vault.getMarkdownFiles();
   for (const file of files) {
-    const content = await app.vault.cachedRead(file);
-    if (content.includes(`source: ${source}`)) return file;
+    const fm = app.metadataCache.getFileCache(file)?.frontmatter;
+    if (fm && fm.source === source) return file;
   }
   return null;
 }
@@ -131,7 +139,6 @@ async function downloadImage(app: App, url: string, folder: string): Promise<str
   await ensureFolder(app, folder);
   const filename = url.split("/").pop()?.split("?")[0] || "image.png";
   const path = folder ? `${folder}/${filename}` : filename;
-  
   const response = await requestUrl({ url, method: "GET" });
   await app.vault.createBinary(path, response.arrayBuffer);
   return path;
@@ -157,95 +164,19 @@ function getDomainTags(url: string): string[] {
   } catch { return []; }
 }
 
-// ============ Frontmatter ============
 function buildFrontmatter(req: SaveRequest): string {
   const p = req.payload;
   const title = (p.title || "Untitled").replace(/"/g, "'");
   const lines: string[] = ["---", `title: "${title}"`];
   if (p.url) lines.push(`source: ${p.url}`);
   lines.push(`created: ${timestamp()}`, `type: ${p.type}`);
-  
   const tags = getDomainTags(p.url || "");
   lines.push(`tags: [${tags.map(t => `"${t}"`).join(", ")}]`);
   lines.push("---", "");
   return lines.join("\n");
 }
 
-// ============ Main builder ============
-async function buildMarkdown(req: SaveRequest, app: App, templates?: Record<string, string>): Promise<string> {
-  const { type } = req.payload;
-  const fm = buildFrontmatter(req);
-  const tpl = templates?.[type];
-  if (tpl && tpl.trim()) return fm + renderTemplate(tpl, req.payload);
-  const body = (
-    type === "link"   ? await buildLinkBody(req, app) :
-    type === "image"  ? await buildImageBody(req, app) :
-    type === "selection" ? await buildSelectionBody(req, app) :
-    await buildPageBody(req, app)
-  );
-  return fm + body;
-}
-
-// ============ Link ============
-async function buildLinkBody(req: SaveRequest, app: App): Promise<string> {
-  const { title, url } = req.payload;
-  const displayTitle = title || url || "Untitled link";
-  const L: string[] = [`# ${displayTitle}`, ""];
-  if (url) L.push(`[${url}](${url})`, "");
-  return L.join("\n");
-}
-
-// ============ Image ============
-async function buildImageBody(req: SaveRequest, app: App): Promise<string> {
-  const { title, imageUrl, url } = req.payload;
-  const displayTitle = title || "Image";
-  const L: string[] = [`# ${displayTitle}`, ""];
-  
-  if (imageUrl && req.payload.options.includeImages) {
-    // Скачать картинку локально
-    try {
-      const localPath = await downloadImage(app, imageUrl, "attachments");
-      L.push(`![[${localPath}]]`, "");
-    } catch {
-      L.push(`![](${imageUrl})`, "");
-    }
-  } else if (imageUrl) {
-    L.push(`![](${imageUrl})`, "");
-  }
-  
-  if (url) L.push(`From: [${shortenUrl(url)}](${url})`, "");
-  return L.join("\n");
-}
-
-// ============ Selection ============
-async function buildSelectionBody(req: SaveRequest, app: App): Promise<string> {
-  const p = req.payload;
-  const o = p.options;
-  const L: string[] = [];
-  if (o.includeTitle && p.title) L.push(`# ${p.title}`, "");
-  if (o.includeSelection && p.selectedText) {
-    const quoted = p.selectedText.split("\n").map(l => `> ${l}`).join("\n");
-    L.push(quoted, "");
-  }
-  return L.join("\n");
-}
-
-// ============ Page / Note ============
-async function buildPageBody(req: SaveRequest, app: App): Promise<string> {
-  const p = req.payload;
-  const o = p.options;
-  const L: string[] = [];
-  if (o.includeTitle && p.title) L.push(`# ${p.title}`, "");
-  if (o.includeSelection && p.selectedText) {
-    const quoted = p.selectedText.split("\n").map(l => `> ${l}`).join("\n");
-    L.push(quoted, "");
-  }
-  if (o.includeMarkdown && p.markdown) L.push(p.markdown.trim(), "");
-  else if (o.includeContent && p.content) L.push(p.content.trim(), "");
-  return L.join("\n");
-}
-
-function renderTemplate(tpl: string, p: CapturePayload): string {
+function renderTemplate(tpl: string, p: any): string {
   const now = new Date();
   const date = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
   const time = `${pad(now.getHours())}:${pad(now.getMinutes())}`;
@@ -261,7 +192,73 @@ function renderTemplate(tpl: string, p: CapturePayload): string {
     .replaceAll("{type}", p.type);
 }
 
-// ============ Utils ============
+async function buildMarkdown(req: SaveRequest, app: App, templates?: Record<string, string>): Promise<string> {
+  const { type } = req.payload;
+  const fm = buildFrontmatter(req);
+  const tpl = templates?.[type];
+  if (tpl && tpl.trim()) return fm + renderTemplate(tpl, req.payload);
+
+  const body = (
+    type === "link"   ? await buildLinkBody(req, app) :
+    type === "image"  ? await buildImageBody(req, app) :
+    type === "selection" ? await buildSelectionBody(req, app) :
+    await buildPageBody(req, app)
+  );
+  return fm + body;
+}
+
+async function buildLinkBody(req: SaveRequest, app: App): Promise<string> {
+  const { title, url } = req.payload;
+  const displayTitle = title || url || "Untitled link";
+  const L: string[] = [`# ${displayTitle}`, ""];
+  if (url) L.push(`[${url}](${url})`, "");
+  return L.join("\n");
+}
+
+async function buildImageBody(req: SaveRequest, app: App): Promise<string> {
+  const { title, imageUrl, url } = req.payload;
+  const displayTitle = title || "Image";
+  const L: string[] = [`# ${displayTitle}`, ""];
+  if (imageUrl && req.payload.options.includeImages) {
+    try {
+      const localPath = await downloadImage(app, imageUrl, "attachments");
+      L.push(`![[${localPath}]]`, "");
+    } catch {
+      L.push(`![](${imageUrl})`, "");
+    }
+  } else if (imageUrl) {
+    L.push(`![](${imageUrl})`, "");
+  }
+  if (url) L.push(`From: [${shortenUrl(url)}](${url})`, "");
+  return L.join("\n");
+}
+
+async function buildSelectionBody(req: SaveRequest, app: App): Promise<string> {
+  const p = req.payload;
+  const o = p.options;
+  const L: string[] = [];
+  if (o.includeTitle && p.title) L.push(`# ${p.title}`, "");
+  if (o.includeSelection && p.selectedText) {
+    const quoted = p.selectedText.split("\n").map(l => `> ${l}`).join("\n");
+    L.push(quoted, "");
+  }
+  return L.join("\n");
+}
+
+async function buildPageBody(req: SaveRequest, app: App): Promise<string> {
+  const p = req.payload;
+  const o = p.options;
+  const L: string[] = [];
+  if (o.includeTitle && p.title) L.push(`# ${p.title}`, "");
+  if (o.includeSelection && p.selectedText) {
+    const quoted = p.selectedText.split("\n").map(l => `> ${l}`).join("\n");
+    L.push(quoted, "");
+  }
+  if (o.includeMarkdown && p.markdown) L.push(p.markdown.trim(), "");
+  else if (o.includeContent && p.content) L.push(p.content.trim(), "");
+  return L.join("\n");
+}
+
 function shortenUrl(url: string): string {
   try { return new URL(url).hostname + new URL(url).pathname.replace(/\/$/, ""); }
   catch { return url; }

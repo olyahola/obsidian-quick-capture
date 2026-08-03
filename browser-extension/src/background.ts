@@ -113,7 +113,12 @@ async function quickSave(tabId: number, payload: CapturePayload) {
   if (!settings.token) throw new Error("No API token. Open extension settings.");
   const req: SaveRequest = { mode: "create", folder: settings.defaultFolder, payload };
   try {
-    await api.save(settings, req);
+    const resp = await api.save(settings, req);
+    if (!resp.success && resp.error === "duplicate") {
+      const existing = (resp as any);
+      toast(tabId, `Duplicate: ${existing.title} — use chooser to append`, "info");
+      return;
+    }
     toast(tabId, "Saved to Obsidian", "ok");
   } catch (e) {
     if (e instanceof ApiError && e.kind === "network") {
