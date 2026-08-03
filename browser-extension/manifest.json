@@ -1,0 +1,29 @@
+{
+  "manifest_version": 3,
+  "name": "Obsidian Quick Capture",
+  "version": "1.2.1",
+  "description": "Save pages, selections, links and images to your local Obsidian vault. 100% local.",
+  "permissions": ["activeTab", "contextMenus", "storage", "scripting", "notifications", "alarms"],
+  "host_permissions": ["http://127.0.0.1/*"],
+  "background": { "service_worker": "background.js" },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Quick Capture",
+    "default_icon": { "16": "icons/icon16.png", "32": "icons/icon32.png", "48": "icons/icon48.png", "128": "icons/icon128.png" }
+  },
+  "icons": { "16": "icons/icon16.png", "32": "icons/icon32.png", "48": "icons/icon48.png", "128": "icons/icon128.png" },
+  "commands": {
+    "quick-save": {
+      "suggested_key": { "default": "Ctrl+Shift+O", "mac": "Command+Shift+O" },
+      "description": "Quick save current page to Obsidian"
+    },
+    "save-choose": {
+      "suggested_key": { "default": "Ctrl+Shift+P", "mac": "Command+Shift+P" },
+      "description": "Save with folder/note chooser"
+    }
+  },
+  "content_scripts": [
+    { "matches": ["<all_urls>"], "js": ["content.js"], "run_at": "document_idle" },
+    { "matches": ["<all_urls>"], "js": ["content-ui.js"], "run_at": "document_idle" }
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  "id": "obsidian-quick-capture",
+  "name": "Quick Capture",
+  "version": "1.3.0",
+  "minAppVersion": "1.0.0",
+  "description": "Local HTTP API that lets the browser extension save pages, selections, links and images into this vault. 100% local.",
+  "author": "QuickCapture",
+  "isDesktopOnly": true
+}
